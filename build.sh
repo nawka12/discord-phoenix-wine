@@ -7,6 +7,8 @@
 #   winegstreamer.dll       H.264 encoder accepts ICodecAPI settings (camera video): patches/patch_winegstreamer.py
 #   propsys.dll             scalar VariantTo* (VariantToUInt32, ...) implemented: patches/patch_propsys.py
 #   gdi32.dll               D3DKMT[GS]etProcessSchedulingPriorityClass exported (GPU priority helper): patches/patch_gdi32.py
+#   winex11.so              screen capture reads a portal screencast (screen sharing): patches/patch_winex11.py
+#   user32.dll              GetCursorInfo reports no cursor during the screencast (no capture pauses): patches/patch_user32.py
 # Run again after a Wine update (the launcher does this by itself).
 set -euo pipefail
 
@@ -43,12 +45,14 @@ winebuild --builtin "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll"
 # Modules that need the full source tree (wineserver, and DLLs whose builds need generated headers or
 # resources). Built once per Wine version and patch set, then cached.
 FULL=$OUT/full/$TAG
-FULL_CONF="--enable-win64 --without-x --disable-tests"   # plain configure on x86_64 builds a 32-bit server
-FULL_PATCHES="server shell32 winegstreamer propsys gdi32"      # patches/patch_<name>.py
-FULL_DLLS="shell32 winegstreamer propsys gdi32"                # dlls/<name>/x86_64-windows/<name>.dll
-STAMP=$( (for p in $FULL_PATCHES; do cat "$HERE/patches/patch_$p.py"; done; echo "$FULL_CONF $FULL_DLLS") | sha1sum | cut -c1-12)
+FULL_CONF="--enable-win64 --disable-tests"              # plain configure on x86_64 builds a 32-bit server
+FULL_PATCHES="server shell32 winegstreamer propsys gdi32 winex11 user32"   # patches/patch_<name>.py
+FULL_DLLS="shell32 winegstreamer propsys gdi32 user32"              # dlls/<name>/x86_64-windows/<name>.dll
+FULL_SOS="winex11.drv/winex11.so"                              # dlls/<path>: Linux-side libraries
+STAMP=$( (for p in $FULL_PATCHES; do cat "$HERE/patches/patch_$p.py"; done; echo "$FULL_CONF $FULL_DLLS $FULL_SOS") | sha1sum | cut -c1-12)
 cached=yes; [ "$(cat "$FULL/stamp" 2>/dev/null)" = "$STAMP" ] && [ -x "$FULL/wineserver" ] || cached=no
 for d in $FULL_DLLS; do [ -f "$FULL/$d.dll" ] || cached=no; done
+for so in $FULL_SOS; do [ -f "$FULL/${so##*/}" ] || cached=no; done
 if [ $cached = no ]; then
   echo "== building wineserver and $FULL_DLLS (full $TAG source, several minutes)"
   NUM=${TAG#wine-}
@@ -57,6 +61,7 @@ if [ $cached = no ]; then
   tar -xJf "$FULL/src.tar.xz" -C "$FULL" && rm "$FULL/src.tar.xz"
   for p in $FULL_PATCHES; do python3 -I "$HERE/patches/patch_$p.py" "$FULL/$TAG"; done
   targets="server/wineserver"; for d in $FULL_DLLS; do targets="$targets dlls/$d/x86_64-windows/$d.dll"; done
+  for so in $FULL_SOS; do targets="$targets dlls/$so"; done
   (cd "$FULL/$TAG" && ./configure $FULL_CONF >"$FULL/configure.log" 2>&1 &&
      make -j"$(nproc)" $targets >"$FULL/make.log" 2>&1)
   for t in $targets; do cp "$FULL/$TAG/$t" "$FULL/"; done
@@ -81,6 +86,9 @@ done
 for d in "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll" $(for d in $FULL_DLLS; do echo "$FULL/$d.dll"; done); do
   rm "$TREE/lib/wine/x86_64-windows/${d##*/}"; cp "$d" "$TREE/lib/wine/x86_64-windows/"
 done
+for so in $FULL_SOS; do
+  rm -f "$TREE/lib/wine/x86_64-unix/${so##*/}"; cp "$FULL/${so##*/}" "$TREE/lib/wine/x86_64-unix/"
+done
 
 echo "$VER" > "$OUT/wine-version"
-echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, $FULL_DLLS, wineserver)"
+echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, $FULL_DLLS, winex11, wineserver)"

@@ -5,6 +5,7 @@ X=${DISCORD_PHOENIX_WINE:-$HOME/.local/share/wineprefixes/discord-win-dlls}
 export WINEPREFIX=$HOME/.local/share/wineprefixes/discord-win
 export GPUI_DISABLE_DIRECT_COMPOSITION=1        # Wine has no DirectComposition
 export WINEDLLOVERRIDES="winemenubuilder.exe=d"  # keep Discord updates from adding menu entries
+export DISCORD_PHOENIX_SCREENCAST="$HERE/discord-phoenix-screencast"   # winex11 starts it for screen sharing
 export WINEDEBUG=${WINEDEBUG:--all}
 LOG=${XDG_CACHE_HOME:-$HOME/.cache}/discord-phoenix.log
 

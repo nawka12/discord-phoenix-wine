@@ -19,6 +19,8 @@ only Phoenix uses. Your system Wine and other prefixes are left alone.
 | `winegstreamer.dll` | The H.264 encoder's `ICodecAPI` returns `E_NOTIMPL`, so Phoenix finds no video encoder and camera video is never sent | Common settings are accepted (not yet passed on to GStreamer) |
 | `propsys.dll` | `VariantToUInt32` and the other scalar `VariantTo*` functions are stubs, so Phoenix's encoder probe crashes | Implemented |
 | `gdi32.dll` | `D3DKMTSetProcessSchedulingPriorityClass` isn't exported, so Discord's GPU priority helper crashes | Exported. Setting a priority is refused, which Phoenix handles |
+| `winex11.so` | Under XWayland, reading the screen gives a black picture, so a shared screen is black | Screen reads come from a desktop-portal screencast (see below) |
+| `user32.dll` | `GetCursorInfo` returns a cursor from another process or none, so Phoenix's capture fails whenever Discord isn't in front | Reports no cursor during the screencast; the portal's frames already show the pointer |
 
 The patches are Python scripts in `patches/`. Each finds the code it changes in the fetched Wine sources and prints a
 "skipped" line instead of failing if upstream has changed it.
@@ -64,8 +66,8 @@ The patches are Python scripts in `patches/`. Each finds the code it changes in 
 
 - **Small modules** (`directmanipulation`, `dwrite`): it fetches just their source files from WineHQ, patches them,
   and builds them with `winegcc`.
-- **wineserver and the DLLs in `FULL_DLLS`** (shell32, winegstreamer, propsys, gdi32): it downloads the release
-  tarball, configures it and builds only those targets.
+- **wineserver, the DLLs in `FULL_DLLS`** (shell32, winegstreamer, propsys, gdi32, user32) **and winex11.so**: it
+  downloads the release tarball, configures it and builds only those targets.
   The result is cached in `full/<version>/`.
 
 Everything else in the private tree links to the system Wine. Build output goes to
@@ -82,6 +84,14 @@ What the launcher (`discord-phoenix`) does:
 The patched wineserver is used only if Phoenix starts the prefix's server. If something else in that prefix already
 started the system wineserver, the video fix doesn't apply until that server exits.
 
+## Screen sharing
+
+XWayland can't show Wine the Wayland desktop. When Phoenix starts sharing the screen, the patched winex11 starts
+`discord-phoenix-screencast`. The helper asks the desktop portal for a screencast: KDE shows its screen picker the first
+time, and the choice is remembered. It keeps the newest frame in `$XDG_RUNTIME_DIR/discord-phoenix-screen`, where Wine
+reads it. It exits 15 s after Phoenix stops reading, which also turns off the desktop's sharing indicator. It logs to
+`~/.cache/discord-phoenix-screencast.log`. It needs `python-gobject` and `gst-plugin-pipewire`.
+
 ## Tests
 
 `tests/` has small Win32 programs, each a regression check for one fix:
@@ -95,6 +105,7 @@ started the system wineserver, the video fix doesn't apply until that server exi
 | `enctest` | The Media Foundation H.264 encoder takes `ICodecAPI` settings and encodes 60 frames |
 | `camtest` | Lists cameras through Media Foundation and DirectShow |
 | `varianttest` | `VariantToUInt32`, `VariantToBoolean` and `VariantToInt64` conversions |
+| `screentest` | The screen reads back with content across the whole screen, and Wine's cursor is hidden (shows the screen picker on first run) |
 | `closemenu` | Helper: closes an open popup menu |
 
 ```sh
@@ -105,8 +116,10 @@ WINEPREFIX=~/.local/share/wineprefixes/discord-win ~/.local/share/wineprefixes/d
 
 ## Known issues
 
-- Voice and camera video work. Sharing the entire screen shows a black picture with only the Wine cursor: under
-  XWayland, Wine can only capture XWayland's own (black) root window.
+- Voice, camera video and sharing the entire screen work. Your own preview of a screen share is green (viewers see
+  correct colors).
+- The screen share assumes a desktop scale of 100%. To pick a different screen, delete
+  `~/.local/state/discord-phoenix/screencast-token`.
 - Camera video stays at the bitrate it starts with, and a new viewer may wait up to about 3 s for a picture.
 - Wine delivers some window messages re-entrantly, and GPUI then logs "RefCell already borrowed". A few input events
   may be dropped.

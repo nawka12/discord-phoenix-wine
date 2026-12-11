@@ -1,0 +1,140 @@
+#!/usr/bin/python3 -I
+# Screen source for Discord Phoenix under Wine. XWayland can't show Wine the Wayland desktop, so this asks the
+# desktop portal for a screencast and keeps the newest frame in $XDG_RUNTIME_DIR/discord-phoenix-screen, where
+# the patched winex11 reads it (patches/patch_winex11.py). Wine starts this when a screen share begins; it exits
+# once Wine stops reading. The screen picked first is remembered: delete the token file below to pick again.
+import fcntl, mmap, os, struct, sys, time
+import gi
+gi.require_version('Gst', '1.0')
+gi.require_version('GstVideo', '1.0')
+from gi.repository import Gio, GLib, Gst, GstVideo
+
+RUN = os.environ['XDG_RUNTIME_DIR']
+FRAME_PATH = os.path.join(RUN, 'discord-phoenix-screen')
+TOKEN_PATH = os.path.join(os.environ.get('XDG_STATE_HOME') or os.path.expanduser('~/.local/state'),
+                          'discord-phoenix', 'screencast-token')
+# Header: magic seq width height stride x y area_width area_height pad alive_ms read_ms (64 bytes, then BGRx rows)
+MAGIC, HEADER_SIZE, READ_MS_AT = 0x43535044, 64, 48
+IDLE_MS = 15000         # stop this long after Wine's last read (Phoenix pauses capture now and then)
+
+def now_ms():
+    return int(time.monotonic() * 1000)   # CLOCK_MONOTONIC, as in Wine
+
+def v(sig, value):
+    return GLib.Variant(sig, value)
+
+bus = Gio.bus_get_sync(Gio.BusType.SESSION)
+loop = GLib.MainLoop()
+sender = bus.get_unique_name()[1:].replace('.', '_')
+calls = 0
+
+def portal(method, sig, *args):
+    """Call a ScreenCast method and wait for its Response; return the results, or exit if refused."""
+    global calls
+    calls += 1
+    token = f'dps{os.getpid()}_{calls}'
+    reply = {}
+    def on_response(_conn, _sender, _path, _iface, _signal, params):
+        reply['code'], reply['results'] = params.unpack()
+        loop.quit()
+    sub = bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Request', 'Response',
+                               f'/org/freedesktop/portal/desktop/request/{sender}/{token}', None,
+                               Gio.DBusSignalFlags.NONE, on_response)
+    opts = dict(args[-1], handle_token=v('s', token))
+    bus.call_sync('org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop',
+                  'org.freedesktop.portal.ScreenCast', method, v(sig, (*args[:-1], opts)),
+                  None, Gio.DBusCallFlags.NONE, -1, None)
+    loop.run()
+    bus.signal_unsubscribe(sub)
+    if reply['code'] != 0:
+        sys.exit(f'{method}: refused or cancelled ({reply["code"]})')
+    return reply['results']
+
+log = open(os.path.expanduser('~/.cache/discord-phoenix-screencast.log'), 'a')
+os.dup2(log.fileno(), 2)
+print(time.strftime('%F %T'), 'started', file=sys.stderr, flush=True)
+lock = open(FRAME_PATH + '.lock', 'w')
+try:
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+except BlockingIOError:
+    sys.exit()          # already running
+
+session = portal('CreateSession', '(a{sv})', {'session_handle_token': v('s', f'dps{os.getpid()}')})['session_handle']
+sources = {'types': v('u', 1), 'multiple': v('b', False), 'cursor_mode': v('u', 2), 'persist_mode': v('u', 2)}
+if os.path.exists(TOKEN_PATH):
+    sources['restore_token'] = v('s', open(TOKEN_PATH).read().strip())
+portal('SelectSources', '(oa{sv})', session, sources)
+started = portal('Start', '(osa{sv})', session, '', {})
+if started.get('restore_token'):
+    os.makedirs(os.path.dirname(TOKEN_PATH), exist_ok=True)
+    with open(TOKEN_PATH, 'w') as f:
+        f.write(started['restore_token'])
+node, props = started['streams'][0]
+area_x, area_y = props.get('position', (0, 0))
+area_w, area_h = props.get('size', (0, 0))   # in X coordinates too while the desktop scale is 1
+
+result, fds = bus.call_with_unix_fd_list_sync(
+    'org.freedesktop.portal.Desktop', '/org/freedesktop/portal/desktop', 'org.freedesktop.portal.ScreenCast',
+    'OpenPipeWireRemote', v('(oa{sv})', (session, {})), GLib.VariantType('(h)'), Gio.DBusCallFlags.NONE, -1,
+    None, None)
+pw_fd = fds.get(result.unpack()[0])
+
+frame = open(FRAME_PATH, 'w+b')
+frame.truncate(HEADER_SIZE)
+mm = mmap.mmap(frame.fileno(), HEADER_SIZE)
+seq = 0
+struct.pack_into('<IIIIIiiIIIQQ', mm, 0, MAGIC, seq, 0, 0, 0, 0, 0, 0, 0, 0, now_ms(), now_ms())
+
+def on_sample(sink):
+    global mm, seq
+    sample = sink.emit('pull-sample')
+    info = GstVideo.VideoInfo.new_from_caps(sample.get_caps())
+    width, height, stride = info.width, info.height, info.stride[0]
+    buf = sample.get_buffer()
+    ok, data = buf.map(Gst.MapFlags.READ)
+    if not ok:
+        return Gst.FlowReturn.OK
+    size = HEADER_SIZE + stride * height
+    if len(mm) < size:
+        frame.truncate(size)
+        mm = mmap.mmap(frame.fileno(), size)    # the old mapping stays valid for tick() on the main thread
+    seq += 1    # odd: writing
+    struct.pack_into('<I', mm, 4, seq)
+    mm[HEADER_SIZE:size] = data.data[:stride * height]
+    struct.pack_into('<IIIiiII', mm, 8, width, height, stride, area_x, area_y, area_w or width, area_h or height)
+    seq += 1
+    struct.pack_into('<I', mm, 4, seq)
+    buf.unmap(data)
+    return Gst.FlowReturn.OK
+
+Gst.init(None)
+pipeline = Gst.parse_launch(
+    f'pipewiresrc fd={pw_fd} path={node} keepalive-time=500 always-copy=true ! videoconvert ! '
+    'video/x-raw,format=BGRx ! appsink name=sink emit-signals=true max-buffers=1 drop=true sync=false')
+pipeline.get_by_name('sink').connect('new-sample', on_sample)
+gst_bus = pipeline.get_bus()
+gst_bus.add_signal_watch()
+gst_bus.connect('message::error', lambda _b, msg: (print(msg.parse_error()[0].message, file=sys.stderr), loop.quit()))
+gst_bus.connect('message::eos', lambda *_: loop.quit())
+bus.signal_subscribe('org.freedesktop.portal.Desktop', 'org.freedesktop.portal.Session', 'Closed', session, None,
+                     Gio.DBusSignalFlags.NONE, lambda *_: loop.quit())    # stopped from the desktop
+
+def tick():
+    now = now_ms()
+    struct.pack_into('<Q', mm, 40, now)
+    if now - struct.unpack_from('<Q', mm, READ_MS_AT)[0] > IDLE_MS:
+        loop.quit()     # Wine stopped reading: the share ended
+        return False
+    return True
+
+pipeline.set_state(Gst.State.PLAYING)
+GLib.timeout_add(500, tick)
+loop.run()
+pipeline.set_state(Gst.State.NULL)
+os.unlink(FRAME_PATH)
+print(time.strftime('%F %T'), 'stopped', file=sys.stderr, flush=True)
+try:
+    bus.call_sync('org.freedesktop.portal.Desktop', session, 'org.freedesktop.portal.Session', 'Close', None,
+                  None, Gio.DBusCallFlags.NONE, -1, None)
+except GLib.Error:
+    pass    # already closed
