@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Discord Phoenix
+GenericName=Discord (Windows build via Wine)
+Exec=discord-phoenix
+Icon=discord-phoenix
+Categories=Network;InstantMessaging;
+StartupWMClass=discord.exe

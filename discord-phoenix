@@ -1,0 +1,24 @@
+#!/bin/sh
+# Discord Phoenix (Windows build) in its own Wine prefix, run with a private patched Wine tree (see build.sh).
+HERE=$(dirname "$(readlink -f "$0")")      # this repo, also when started through a symlink
+X=${DISCORD_PHOENIX_WINE:-$HOME/.local/share/wineprefixes/discord-win-dlls}
+export WINEPREFIX=$HOME/.local/share/wineprefixes/discord-win
+export GPUI_DISABLE_DIRECT_COMPOSITION=1        # Wine has no DirectComposition
+export WINEDLLOVERRIDES="winemenubuilder.exe=d"  # keep Discord updates from adding menu entries
+export WINEDEBUG=${WINEDEBUG:--all}
+LOG=${XDG_CACHE_HOME:-$HOME/.cache}/discord-phoenix.log
+
+# A Wine update needs the patched DLLs rebuilt against it.
+WINE=$X/wine/bin/wine
+if [ "$(cat "$X/wine-version" 2>/dev/null)" != "$(/usr/bin/wine --version)" ]; then
+    notify-send -i "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Discord/app.ico" "Discord Phoenix" "Wine was updated, rebuilding its patches…" 2>/dev/null
+    mkdir -p "$X"; "$HERE/build.sh" > "$X/build.log" 2>&1 || WINE=/usr/bin/wine   # stock Wine: Phoenix falls back to the Electron client
+fi
+
+D=$WINEPREFIX/drive_c/users/$USER/AppData/Local/Discord
+P=$(ls -d "$D"/phoenix-[0-9]*/ 2>/dev/null | sort -V | tail -n 1)
+[ -n "$P" ] || { echo "no Phoenix build in $D" >&2; exit 1; }
+# One failed start makes Phoenix hand off to Electron for good; let every launch try again.
+rm -f "$D/phoenix/boot-state" "$D/phoenix/startup-failure.toml" "$D/install-state/handoff.toml"
+
+exec "$WINE" "C:\\users\\$USER\\AppData\\Local\\Discord\\$(basename "$P")\\Discord.exe" "$@" > "$LOG" 2>&1

@@ -1,0 +1,109 @@
+# Discord Phoenix on Linux (Wine)
+
+Discord Phoenix, the Rust/GPUI rewrite of the Discord desktop client, ships only for Windows and macOS. This repo runs
+the Windows build under Wine. It uses the distro's Wine plus a few patched modules, built into a private tree that
+only Phoenix uses. Your system Wine and other prefixes are left alone.
+
+## What gets patched
+
+| Module | Problem in stock Wine | Fix |
+|---|---|---|
+| `directmanipulation.dll` | Activate, Enable, SetContact and similar control methods return `E_NOTIMPL` | They are no-ops that return `S_OK` |
+| `dwrite.dll` | `IDWriteFontSet1::GetMatchingFonts` and `IDWriteFontFallbackBuilder::AddMappings` are stubs | Implemented |
+| | A fallback with no locale entry dereferences NULL | Treated as "no mapping" |
+| | Emoji are invisible: color runs report `glyphImageFormat` NONE, and asking for SVG/PNG with COLR fails | Runs report COLR / TrueType formats, and unsupported formats fall back to COLR |
+| | Spaces at line ends are left out of glyph runs, so words run together | Trailing whitespace stays in the runs, as on Windows |
+| | System font fallback has no rows for emoji, many symbol blocks, math letters (𝗯𝗼𝗹𝗱 bot text), enclosed letters, IPA and CJK radicals, so those show as boxes | Rows added (Twemoji, Noto). A row may list 16 families instead of 4 |
+| `wineserver` | Shared D3D11 fences can't be opened, so DXVK throws and Phoenix exits when a video plays | D3DKMT sync objects hand out their fd |
+| `shell32.dll` | `Shell_NotifyIconGetRect` is a stub, so Phoenix thinks its tray icon is missing and ignores right-clicks | Implemented |
+
+The patches are Python scripts in `patches/`. Each finds the code it changes in the fetched Wine sources and prints a
+"skipped" line instead of failing if upstream has changed it.
+
+## Requirements
+
+- Wine 11.x installed at `/usr/bin/wine` and `/usr/lib/wine` (Arch layout; tested with 11.23, WoW64). The build uses
+  its `winegcc`, `winebuild` and `widl`.
+- clang and lld (they cross-compile the PE modules), gcc, make, flex, bison, python3, curl
+- winetricks (for DXVK)
+- Fonts: `noto-fonts` and `noto-fonts-cjk`
+- Nitro, because Phoenix is in Nitro Early Access
+
+## Setup
+
+1. Create the prefix and install DXVK:
+   ```sh
+   export WINEPREFIX=~/.local/share/wineprefixes/discord-win
+   wineboot -i
+   winetricks -q dxvk
+   ```
+2. Install Discord in the prefix with `wine DiscordSetup.exe` (from discord.com/download). Sign in, then turn on
+   Settings › Phoenix. Discord downloads `phoenix-<version>/` next to `app-<version>/`.
+3. Add a COLR emoji font. Wine can't draw Noto Color Emoji, which is a bitmap (CBDT) font.
+   ```sh
+   curl -L -o "$WINEPREFIX/drive_c/windows/Fonts/TwemojiMozilla.ttf" \
+     https://github.com/mozilla/twemoji-colr/releases/download/v0.7.0/Twemoji.Mozilla.ttf
+   wine reg add 'HKLM\Software\Microsoft\Windows NT\CurrentVersion\Fonts' \
+     /v 'Twemoji Mozilla (TrueType)' /d TwemojiMozilla.ttf /f
+   ```
+4. Build the patched Wine tree. This takes several minutes the first time:
+   ```sh
+   ./build.sh
+   ```
+5. Install the launcher and menu entry, then start "Discord Phoenix" from the menu or run `discord-phoenix`:
+   ```sh
+   ./install.sh
+   ```
+
+## How it works
+
+`build.sh` reads `wine --version` and fetches the matching sources:
+
+- **Small modules** (`directmanipulation`, `dwrite`): it fetches just their source files from WineHQ, patches them,
+  and builds them with `winegcc`.
+- **wineserver and shell32**: it downloads the release tarball, configures it and builds only those two targets.
+  The result is cached in `full/<version>/`.
+
+Everything else in the private tree links to the system Wine. Build output goes to
+`~/.local/share/wineprefixes/discord-win-dlls`; set `DISCORD_PHOENIX_WINE` to change that.
+
+What the launcher (`discord-phoenix`) does:
+
+- Rebuilds the tree when the system Wine version changes. If the build fails, it falls back to stock Wine.
+- Sets `GPUI_DISABLE_DIRECT_COMPOSITION=1`, because Wine has no DirectComposition.
+- Clears Phoenix's boot-failure markers. Otherwise one failed start sends every later launch to the Electron client.
+- Runs the newest `phoenix-*` build directly.
+- Logs to `~/.cache/discord-phoenix.log`.
+
+The patched wineserver is used only if Phoenix starts the prefix's server. If something else in that prefix already
+started the system wineserver, the video fix doesn't apply until that server exits.
+
+## Tests
+
+`tests/` has small Win32 programs, each a regression check for one fix:
+
+| Program | Checks |
+|---|---|
+| `fancytest` | Prints the fallback font for 36 code points; `NOTDEF` means a box |
+| `layouttest` | Prints the glyph runs of mixed strings, as GPUI sees them |
+| `fencetest` | Shares an `ID3D11Fence` between two devices |
+| `traytest` | `Shell_NotifyIconGetRect` succeeds while an icon exists and fails after it's deleted |
+| `closemenu` | Helper: closes an open popup menu |
+
+```sh
+cd tests
+winegcc -b x86_64-windows -mconsole -o fancytest.exe fancytest.c -ldwrite   # fencetest: -ld3d11, traytest: -lshell32
+WINEPREFIX=~/.local/share/wineprefixes/discord-win ~/.local/share/wineprefixes/discord-win-dlls/wine/bin/wine fancytest.exe
+```
+
+## Known issues
+
+- Voice calls, video calls and screen sharing are untested.
+- Wine delivers some window messages re-entrantly, and GPUI then logs "RefCell already borrowed". A few input events
+  may be dropped.
+- Direct Manipulation is only stubbed, so touchpad scrolling uses plain wheel events.
+- The tray menu opens. Closing it by clicking outside it is untested under Wayland; Esc closes it.
+
+## License
+
+LGPL-2.1-or-later, the same as Wine. The patches change Wine code. See `LICENSE`.
