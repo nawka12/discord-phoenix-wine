@@ -4,6 +4,9 @@ HERE=$(dirname "$(readlink -f "$0")")      # this repo, also when started throug
 X=${DISCORD_PHOENIX_WINE:-$HOME/.local/share/wineprefixes/discord-win-dlls}
 export WINEPREFIX=$HOME/.local/share/wineprefixes/discord-win
 export GPUI_DISABLE_DIRECT_COMPOSITION=1        # Wine has no DirectComposition
+# Media Foundation's MP4 playback hands Phoenix D3D11 frames that it draws solid green. Without qtdemux, Wine
+# can't open MP4s, so Phoenix uses its own player (CPU frames, decoded by Wine's H.264 MFT) instead.
+export GST_PLUGIN_FEATURE_RANK=qtdemux:NONE
 export WINEDLLOVERRIDES="winemenubuilder.exe=d"  # keep Discord updates from adding menu entries
 export DISCORD_PHOENIX_SCREENCAST="$HERE/discord-phoenix-screencast"   # winex11 starts it for screen sharing
 export WINEDEBUG=${WINEDEBUG:--all}
@@ -15,6 +18,8 @@ if [ "$(cat "$X/wine-version" 2>/dev/null)" != "$(/usr/bin/wine --version)" ]; t
     notify-send -i "$WINEPREFIX/drive_c/users/$USER/AppData/Local/Discord/app.ico" "Discord Phoenix" "Wine was updated, rebuilding its patches…" 2>/dev/null
     mkdir -p "$X"; "$HERE/build.sh" > "$X/build.log" 2>&1 || WINE=/usr/bin/wine   # stock Wine: Phoenix falls back to the Electron client
 fi
+# The tree's DXVK (d3d11/dxgi, patched for RGB -> NV12 video blits) instead of the prefix's native DXVK.
+[ "$WINE" = "$X/wine/bin/wine" ] && export WINEDLLOVERRIDES="$WINEDLLOVERRIDES;d3d11,dxgi=b"
 
 D=$WINEPREFIX/drive_c/users/$USER/AppData/Local/Discord
 P=$(ls -d "$D"/phoenix-[0-9]*/ 2>/dev/null | sort -V | tail -n 1)

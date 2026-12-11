@@ -9,6 +9,7 @@
 #   gdi32.dll               D3DKMT[GS]etProcessSchedulingPriorityClass exported (GPU priority helper): patches/patch_gdi32.py
 #   winex11.so              screen capture reads a portal screencast (screen sharing): patches/patch_winex11.py
 #   user32.dll              GetCursorInfo reports no cursor during the screencast (no capture pauses): patches/patch_user32.py
+#   d3d11.dll, dxgi.dll     DXVK (built here, not Wine's): RGB -> NV12 video blits convert colors (screen-share preview): patches/patch_dxvk.py
 # Run again after a Wine update (the launcher does this by itself).
 set -euo pipefail
 
@@ -70,6 +71,23 @@ if [ $cached = no ]; then
   echo "$STAMP" > "$FULL/stamp"
 fi
 
+# DXVK (MinGW build), cached per version and patch. The launcher selects it with WINEDLLOVERRIDES=d3d11,dxgi=b.
+DXVK_VER=3.2.1
+DX=$OUT/dxvk
+DX_STAMP=$( (echo "$DXVK_VER"; cat "$HERE/patches/patch_dxvk.py") | sha1sum | cut -c1-12)
+if [ "$(cat "$DX/stamp" 2>/dev/null)" != "$DX_STAMP" ] || [ ! -f "$DX/d3d11.dll" ] || [ ! -f "$DX/dxgi.dll" ]; then
+  echo "== building DXVK $DXVK_VER (several minutes)"
+  rm -rf "$DX"; mkdir -p "$DX"
+  git clone -q --depth 1 --branch "v$DXVK_VER" --recurse-submodules --shallow-submodules https://github.com/doitsujin/dxvk "$DX/src"
+  python3 -I "$HERE/patches/patch_dxvk.py" "$DX/src"
+  (cd "$DX/src" && meson setup --cross-file build-win64.txt --buildtype release --strip -Denable_d3d8=false -Denable_d3d9=false -Denable_d3d10=false build >"$DX/build.log" 2>&1 &&
+     ninja -C build src/d3d11/d3d11.dll src/dxgi/dxgi.dll >>"$DX/build.log" 2>&1)
+  cp "$DX/src/build/src/d3d11/d3d11.dll" "$DX/src/build/src/dxgi/dxgi.dll" "$DX/"
+  rm -rf "$DX/src"
+  winebuild --builtin "$DX/d3d11.dll" "$DX/dxgi.dll"
+  echo "$DX_STAMP" > "$DX/stamp"
+fi
+
 echo "== assembling $TREE"
 rm -rf "$TREE"; mkdir -p "$TREE/bin" "$TREE/lib/wine/x86_64-windows" "$TREE/lib/wine/x86_64-unix" "$TREE/share"
 # Wine finds its DLL folder from the real paths of bin/wine and ntdll.so, so those two are copies.
@@ -83,7 +101,7 @@ for f in "$SYS"/x86_64-unix/*; do ln -s "$f" "$TREE/lib/wine/x86_64-unix/"; done
 for f in ntdll.so wine wine-preloader; do   # resolved via /proc/self/exe or dladdr: must be real files here
   [ -e "$SYS/x86_64-unix/$f" ] && { rm -f "$TREE/lib/wine/x86_64-unix/$f"; cp "$SYS/x86_64-unix/$f" "$TREE/lib/wine/x86_64-unix/"; }
 done
-for d in "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll" $(for d in $FULL_DLLS; do echo "$FULL/$d.dll"; done); do
+for d in "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll" "$DX/d3d11.dll" "$DX/dxgi.dll" $(for d in $FULL_DLLS; do echo "$FULL/$d.dll"; done); do
   rm "$TREE/lib/wine/x86_64-windows/${d##*/}"; cp "$d" "$TREE/lib/wine/x86_64-windows/"
 done
 for so in $FULL_SOS; do
@@ -91,4 +109,4 @@ for so in $FULL_SOS; do
 done
 
 echo "$VER" > "$OUT/wine-version"
-echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, $FULL_DLLS, winex11, wineserver)"
+echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, $FULL_DLLS, winex11, wineserver, DXVK $DXVK_VER)"

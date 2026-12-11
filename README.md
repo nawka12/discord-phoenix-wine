@@ -21,16 +21,19 @@ only Phoenix uses. Your system Wine and other prefixes are left alone.
 | `gdi32.dll` | `D3DKMTSetProcessSchedulingPriorityClass` isn't exported, so Discord's GPU priority helper crashes | Exported. Setting a priority is refused, which Phoenix handles |
 | `winex11.so` | Under XWayland, reading the screen gives a black picture, so a shared screen is black | Screen reads come from a desktop-portal screencast (see below) |
 | `user32.dll` | `GetCursorInfo` returns a cursor from another process or none, so Phoenix's capture fails whenever Discord isn't in front | Reports no cursor during the screencast; the portal's frames already show the pointer |
+| `d3d11.dll`, `dxgi.dll` (DXVK 3.2.1) | `VideoProcessorBlt` from RGB to NV12 copies R, G, B into Cr, Y, Cb, so Phoenix's own screen-share preview is green | The blit converts with the BT.601 or BT.709 matrix, limited or full range, from the output color space |
 
-The patches are Python scripts in `patches/`. Each finds the code it changes in the fetched Wine sources and prints a
-"skipped" line instead of failing if upstream has changed it.
+The patches are Python scripts in `patches/`. Each finds the code it changes in the fetched Wine (or DXVK) sources and
+prints a "skipped" line instead of failing if upstream has changed it.
 
 ## Requirements
 
 - Wine 11.x installed at `/usr/bin/wine` and `/usr/lib/wine` (Arch layout; tested with 11.23, WoW64). The build uses
   its `winegcc`, `winebuild` and `widl`.
 - clang and lld (they cross-compile the PE modules), gcc, make, flex, bison, python3, curl
+- To build DXVK: mingw-w64-gcc, meson, ninja, glslang and git
 - winetricks (for DXVK)
+- `gst-libav`, so Wine decodes H.264 video with FFmpeg rather than OpenH264
 - Fonts: `noto-fonts` and `noto-fonts-cjk`
 - Nitro, because Phoenix is in Nitro Early Access
 
@@ -69,14 +72,21 @@ The patches are Python scripts in `patches/`. Each finds the code it changes in 
 - **wineserver, the DLLs in `FULL_DLLS`** (shell32, winegstreamer, propsys, gdi32, user32) **and winex11.so**: it
   downloads the release tarball, configures it and builds only those targets.
   The result is cached in `full/<version>/`.
+- **DXVK**: it clones the DXVK release, patches it, and cross-builds `d3d11.dll` and `dxgi.dll` with MinGW. They are
+  marked as Wine builtins and cached in `dxvk/`.
 
-Everything else in the private tree links to the system Wine. Build output goes to
+Everything else in the private tree links to the system Wine. The private tree's DXVK replaces Wine's own `d3d11` and
+`dxgi`. Build output goes to
 `~/.local/share/wineprefixes/discord-win-dlls`; set `DISCORD_PHOENIX_WINE` to change that.
 
 What the launcher (`discord-phoenix`) does:
 
 - Rebuilds the tree when the system Wine version changes. If the build fails, it falls back to stock Wine.
 - Sets `GPUI_DISABLE_DIRECT_COMPOSITION=1`, because Wine has no DirectComposition.
+- Sets `WINEDLLOVERRIDES=d3d11,dxgi=b` when it runs the private tree, so the patched DXVK is used instead of the
+  prefix's native one (winetricks' DXVK, which is still used by everything else in the prefix).
+- Sets `GST_PLUGIN_FEATURE_RANK=qtdemux:NONE`, so that Wine's Media Foundation can't open MP4s. Phoenix draws Media
+  Foundation's video frames solid green, while its own player draws through the CPU and works.
 - Clears Phoenix's boot-failure markers. Otherwise one failed start sends every later launch to the Electron client.
 - Runs the newest `phoenix-*` build directly.
 - Logs to `~/.cache/discord-phoenix.log`.
@@ -101,6 +111,7 @@ reads it. It exits 15 s after Phoenix stops reading, which also turns off the de
 | `fancytest` | Prints the fallback font for 36 code points; `NOTDEF` means a box |
 | `layouttest` | Prints the glyph runs of mixed strings, as GPUI sees them |
 | `fencetest` | Shares an `ID3D11Fence` between two devices |
+| `vptest` | `VideoProcessorBlt` from BGRA to NV12 gives the BT.709 limited-range Y, U and V (use `-ld3d11 -ldxgi -luuid`; run with `WINEDLLOVERRIDES=d3d11,dxgi=b`) |
 | `traytest` | `Shell_NotifyIconGetRect` succeeds while an icon exists and fails after it's deleted |
 | `enctest` | The Media Foundation H.264 encoder takes `ICodecAPI` settings and encodes 60 frames |
 | `camtest` | Lists cameras through Media Foundation and DirectShow |
@@ -116,8 +127,9 @@ WINEPREFIX=~/.local/share/wineprefixes/discord-win ~/.local/share/wineprefixes/d
 
 ## Known issues
 
-- Voice, camera video and sharing the entire screen work. Your own preview of a screen share is green (viewers see
-  correct colors).
+- MP4s that store many seconds of audio before the first video frame fail with "This video couldn't be played", or
+  freeze on one frame while the audio plays. Phoenix's own player reads files in order and starves the video.
+- Voice, camera video and sharing the entire screen work.
 - The screen share assumes a desktop scale of 100%. To pick a different screen, delete
   `~/.local/state/discord-phoenix/screencast-token`.
 - Camera video stays at the bitrate it starts with, and a new viewer may wait up to about 3 s for a picture.
