@@ -16,6 +16,9 @@ only Phoenix uses. Your system Wine and other prefixes are left alone.
 | | System font fallback has no rows for emoji, many symbol blocks, math letters (𝗯𝗼𝗹𝗱 bot text), enclosed letters, IPA and CJK radicals, so those show as boxes | Rows added (Twemoji, Noto). A row may list 16 families instead of 4 |
 | `wineserver` | Shared D3D11 fences can't be opened, so DXVK throws and Phoenix exits when a video plays | D3DKMT sync objects hand out their fd |
 | `shell32.dll` | `Shell_NotifyIconGetRect` is a stub, so Phoenix thinks its tray icon is missing and ignores right-clicks | Implemented |
+| `winegstreamer.dll` | The H.264 encoder's `ICodecAPI` returns `E_NOTIMPL`, so Phoenix finds no video encoder and camera video is never sent | Common settings are accepted (not yet passed on to GStreamer) |
+| `propsys.dll` | `VariantToUInt32` and the other scalar `VariantTo*` functions are stubs, so Phoenix's encoder probe crashes | Implemented |
+| `gdi32.dll` | `D3DKMTSetProcessSchedulingPriorityClass` isn't exported, so Discord's GPU priority helper crashes | Exported. Setting a priority is refused, which Phoenix handles |
 
 The patches are Python scripts in `patches/`. Each finds the code it changes in the fetched Wine sources and prints a
 "skipped" line instead of failing if upstream has changed it.
@@ -61,7 +64,8 @@ The patches are Python scripts in `patches/`. Each finds the code it changes in 
 
 - **Small modules** (`directmanipulation`, `dwrite`): it fetches just their source files from WineHQ, patches them,
   and builds them with `winegcc`.
-- **wineserver and shell32**: it downloads the release tarball, configures it and builds only those two targets.
+- **wineserver and the DLLs in `FULL_DLLS`** (shell32, winegstreamer, propsys, gdi32): it downloads the release
+  tarball, configures it and builds only those targets.
   The result is cached in `full/<version>/`.
 
 Everything else in the private tree links to the system Wine. Build output goes to
@@ -88,17 +92,22 @@ started the system wineserver, the video fix doesn't apply until that server exi
 | `layouttest` | Prints the glyph runs of mixed strings, as GPUI sees them |
 | `fencetest` | Shares an `ID3D11Fence` between two devices |
 | `traytest` | `Shell_NotifyIconGetRect` succeeds while an icon exists and fails after it's deleted |
+| `enctest` | The Media Foundation H.264 encoder takes `ICodecAPI` settings and encodes 60 frames |
+| `camtest` | Lists cameras through Media Foundation and DirectShow |
+| `varianttest` | `VariantToUInt32`, `VariantToBoolean` and `VariantToInt64` conversions |
 | `closemenu` | Helper: closes an open popup menu |
 
 ```sh
 cd tests
-winegcc -b x86_64-windows -mconsole -o fancytest.exe fancytest.c -ldwrite   # fencetest: -ld3d11, traytest: -lshell32
+winegcc -b x86_64-windows -mconsole -o fancytest.exe fancytest.c -ldwrite   # fencetest: -ld3d11, traytest: -lshell32, enctest: see its header
 WINEPREFIX=~/.local/share/wineprefixes/discord-win ~/.local/share/wineprefixes/discord-win-dlls/wine/bin/wine fancytest.exe
 ```
 
 ## Known issues
 
-- Voice calls, video calls and screen sharing are untested.
+- Voice and camera video work. Sharing the entire screen shows a black picture with only the Wine cursor: under
+  XWayland, Wine can only capture XWayland's own (black) root window.
+- Camera video stays at the bitrate it starts with, and a new viewer may wait up to about 3 s for a picture.
 - Wine delivers some window messages re-entrantly, and GPUI then logs "RefCell already borrowed". A few input events
   may be dropped.
 - Direct Manipulation is only stubbed, so touchpad scrolling uses plain wheel events.

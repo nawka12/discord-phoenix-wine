@@ -4,6 +4,9 @@
 #   dwrite.dll              font matching/fallback, emoji (COLR), layout fixes: see patches/patch_dwrite.py
 #   wineserver              shared D3D fences (D3DKMT sync objects) can be imported: patches/patch_server.py
 #   shell32.dll             Shell_NotifyIconGetRect implemented (tray menus): patches/patch_shell32.py
+#   winegstreamer.dll       H.264 encoder accepts ICodecAPI settings (camera video): patches/patch_winegstreamer.py
+#   propsys.dll             scalar VariantTo* (VariantToUInt32, ...) implemented: patches/patch_propsys.py
+#   gdi32.dll               D3DKMT[GS]etProcessSchedulingPriorityClass exported (GPU priority helper): patches/patch_gdi32.py
 # Run again after a Wine update (the launcher does this by itself).
 set -euo pipefail
 
@@ -37,22 +40,26 @@ CFLAGS=(-b x86_64-windows -shared -O2 -D__WINESRC__ -I"$SRC/inc")
 (cd "$SRC/dwrite" && winegcc "${CFLAGS[@]}" -I. -o dwrite.dll dwrite.spec $DW_SRCS -luser32 -lgdi32 -ladvapi32 2>build.log)
 winebuild --builtin "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll"
 
-# wineserver and shell32: built from the full source tree, cached per Wine version and patch
+# Modules that need the full source tree (wineserver, and DLLs whose builds need generated headers or
+# resources). Built once per Wine version and patch set, then cached.
 FULL=$OUT/full/$TAG
 FULL_CONF="--enable-win64 --without-x --disable-tests"   # plain configure on x86_64 builds a 32-bit server
-SHELL32=dlls/shell32/x86_64-windows/shell32.dll
-STAMP=$( (cat "$HERE/patches/patch_server.py" "$HERE/patches/patch_shell32.py"; echo "$FULL_CONF") | sha1sum | cut -c1-12)
-if [ "$(cat "$FULL/stamp" 2>/dev/null)" != "$STAMP" ] || [ ! -x "$FULL/wineserver" ] || [ ! -f "$FULL/shell32.dll" ]; then
-  echo "== building wineserver and shell32 (full $TAG source, several minutes)"
+FULL_PATCHES="server shell32 winegstreamer propsys gdi32"      # patches/patch_<name>.py
+FULL_DLLS="shell32 winegstreamer propsys gdi32"                # dlls/<name>/x86_64-windows/<name>.dll
+STAMP=$( (for p in $FULL_PATCHES; do cat "$HERE/patches/patch_$p.py"; done; echo "$FULL_CONF $FULL_DLLS") | sha1sum | cut -c1-12)
+cached=yes; [ "$(cat "$FULL/stamp" 2>/dev/null)" = "$STAMP" ] && [ -x "$FULL/wineserver" ] || cached=no
+for d in $FULL_DLLS; do [ -f "$FULL/$d.dll" ] || cached=no; done
+if [ $cached = no ]; then
+  echo "== building wineserver and $FULL_DLLS (full $TAG source, several minutes)"
   NUM=${TAG#wine-}
   rm -rf "$FULL"; mkdir -p "$FULL"
   curl -fsSL --retry 3 -o "$FULL/src.tar.xz" "https://dl.winehq.org/wine/source/${NUM%%.*}.x/$TAG.tar.xz"
   tar -xJf "$FULL/src.tar.xz" -C "$FULL" && rm "$FULL/src.tar.xz"
-  python3 -I "$HERE/patches/patch_server.py" "$FULL/$TAG"
-  python3 -I "$HERE/patches/patch_shell32.py" "$FULL/$TAG"
+  for p in $FULL_PATCHES; do python3 -I "$HERE/patches/patch_$p.py" "$FULL/$TAG"; done
+  targets="server/wineserver"; for d in $FULL_DLLS; do targets="$targets dlls/$d/x86_64-windows/$d.dll"; done
   (cd "$FULL/$TAG" && ./configure $FULL_CONF >"$FULL/configure.log" 2>&1 &&
-     make -j"$(nproc)" server/wineserver "$SHELL32" >"$FULL/make.log" 2>&1)
-  cp "$FULL/$TAG/server/wineserver" "$FULL/$TAG/$SHELL32" "$FULL/"
+     make -j"$(nproc)" $targets >"$FULL/make.log" 2>&1)
+  for t in $targets; do cp "$FULL/$TAG/$t" "$FULL/"; done
   file "$FULL/wineserver" | grep -q 'x86-64' || { echo "wineserver is not a 64-bit build"; exit 1; }
   rm -rf "$FULL/$TAG"
   echo "$STAMP" > "$FULL/stamp"
@@ -71,9 +78,9 @@ for f in "$SYS"/x86_64-unix/*; do ln -s "$f" "$TREE/lib/wine/x86_64-unix/"; done
 for f in ntdll.so wine wine-preloader; do   # resolved via /proc/self/exe or dladdr: must be real files here
   [ -e "$SYS/x86_64-unix/$f" ] && { rm -f "$TREE/lib/wine/x86_64-unix/$f"; cp "$SYS/x86_64-unix/$f" "$TREE/lib/wine/x86_64-unix/"; }
 done
-for d in "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll" "$FULL/shell32.dll"; do
+for d in "$SRC/dm/directmanipulation.dll" "$SRC/dwrite/dwrite.dll" $(for d in $FULL_DLLS; do echo "$FULL/$d.dll"; done); do
   rm "$TREE/lib/wine/x86_64-windows/${d##*/}"; cp "$d" "$TREE/lib/wine/x86_64-windows/"
 done
 
 echo "$VER" > "$OUT/wine-version"
-echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, shell32, wineserver)"
+echo "== done: $TREE/bin/wine ($VER + patched directmanipulation, dwrite, $FULL_DLLS, wineserver)"
